@@ -148,6 +148,25 @@ test("array with constraints", () => {
   expect(() => schema.parse([1, 2, 3, 4, 5])).toThrow();
 });
 
+test("array with minItems and maxItems without items", () => {
+  const schema = fromJSONSchema({
+    type: "array",
+    minItems: 2,
+    maxItems: 4,
+  });
+  expect(schema.safeParse([]).success).toBe(false);
+  expect(schema.safeParse([1]).success).toBe(false);
+  expect(schema.parse([1, "two"])).toEqual([1, "two"]);
+  expect(schema.parse([1, "two", true, null])).toEqual([1, "two", true, null]);
+  expect(schema.safeParse([1, 2, 3, 4, 5]).success).toBe(false);
+  expect(z.toJSONSchema(schema)).toMatchObject({ type: "array", minItems: 2, maxItems: 4 });
+
+  const emptyOnly = fromJSONSchema({ type: "array", minItems: 0, maxItems: 0 });
+  expect(emptyOnly.parse([])).toEqual([]);
+  expect(emptyOnly.safeParse([1]).success).toBe(false);
+  expect(z.toJSONSchema(emptyOnly)).toMatchObject({ type: "array", minItems: 0, maxItems: 0 });
+});
+
 test("tuple with prefixItems (draft-2020-12)", () => {
   const schema = fromJSONSchema({
     $schema: "https://json-schema.org/draft/2020-12/schema",
