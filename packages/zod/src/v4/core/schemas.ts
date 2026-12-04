@@ -49,6 +49,8 @@ export interface ParsePayload<T = unknown> {
   /** @internal Set when the value came from a repeat visit to a node still being
    * parsed. Its checks run on the node itself, against the finished value. */
   memo?: boolean | undefined;
+  /** @internal Set when an issue stopped part of the parse, so the value is unfinished. */
+  stopped?: boolean | undefined;
 }
 
 export type CheckFn<T> = (input: ParsePayload<T>) => util.MaybeAsync<void>;
@@ -246,6 +248,7 @@ export const $ZodType: core.$constructor<$ZodType> = /*@__PURE__*/ core.$constru
             const shouldRun = ch._zod.def.when(payload);
             if (!shouldRun) continue;
           } else if (isAborted) {
+            payload.stopped = true;
             continue;
           }
           const currLen = payload.issues.length;
@@ -2475,14 +2478,71 @@ function handleUnionResults(results: ParsePayload[], final: ParsePayload, inst: 
     return matched[0];
   }
 
-  final.issues.push({
-    code: "invalid_union",
+  return pushUnionIssues(results, final, inst, ctx);
+}
 
-    input: final.value,
-    inst,
-    errors: results.map((result) => result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config()))),
+// structural equality, capped in depth since an issue can carry its input
+function sameIssue(x: any, y: any, depth = 16): boolean {
+  if (x === y) return true;
+  if (!depth || !x || !y || typeof x !== "object" || typeof y !== "object") return false;
+  if (Array.isArray(x)) {
+    if (!Array.isArray(y) || x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) if (!sameIssue(x[i], y[i], depth - 1)) return false;
+    return true;
+  }
+  const keys = Object.keys(x);
+  if (keys.length !== Object.keys(y).length) return false;
+  for (const k of keys) if (!sameIssue(x[k], y[k], depth - 1)) return false;
+  return true;
+}
+
+type IssueBucket = errors.$ZodIssue[] | Record<string, errors.$ZodIssue[]>;
+
+const pathKey = (iss: errors.$ZodIssue): string => iss.path.map(String).join("\0");
+
+function findIssue(bucket: IssueBucket, iss: errors.$ZodIssue): errors.$ZodIssue | undefined {
+  const list = Array.isArray(bucket) ? bucket : bucket[pathKey(iss)];
+  if (list) for (const other of list) if (other.message === iss.message && sameIssue(other, iss)) return other;
+  return undefined;
+}
+
+// an issue every option reports is reported once, beside the union, so options sharing a child don't each carry its errors; if an option is left with nothing else, it is the closest match and the shared issues alone explain the failure
+function pushUnionIssues(
+  results: ParsePayload[],
+  final: ParsePayload,
+  inst: $ZodUnion,
+  ctx?: ParseContext
+): ParsePayload {
+  const lists = results.map((result) => result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())));
+  // a long list is bucketed by path, so it isn't scanned once per issue
+  const buckets: IssueBucket[] = lists.some((list) => list.length > 15)
+    ? lists.map((list) => {
+        const map: Record<string, errors.$ZodIssue[]> = Object.create(null);
+        for (const iss of list) {
+          const key = pathKey(iss);
+          if (map[key]) map[key].push(iss);
+          else map[key] = [iss];
+        }
+        return map;
+      })
+    : lists;
+  const shared: errors.$ZodRawIssue[] = [];
+  let matched: Set<errors.$ZodIssue> | undefined;
+  // a shared issue is necessarily among the first option's
+  lists[0]?.forEach((iss, i) => {
+    for (let o = 1; o < buckets.length; o++) if (!findIssue(buckets[o]!, iss)) return;
+    matched ??= new Set();
+    for (let o = 1; o < buckets.length; o++) matched.add(findIssue(buckets[o]!, iss)!);
+    matched.add(iss);
+    // already finalized, so an error map runs once per issue; the abort flag still has to reach the parent
+    shared.push({ ...iss, continue: results[0]!.issues[i]!.continue } as errors.$ZodRawIssue);
   });
-
+  const own = matched ? lists.map((list) => list.filter((iss) => !matched!.has(iss))) : lists;
+  if (own.every((list) => list.length))
+    final.issues.push({ code: "invalid_union", input: final.value, inst, errors: own });
+  // the shared issues alone fail it, and no option's value was adopted
+  else final.stopped = true;
+  final.issues.push(...shared);
   return final;
 }
 
@@ -2567,12 +2627,7 @@ function handleExclusiveUnionResults(
 
   if (matches.length === 0) {
     // No matches - same as regular union
-    final.issues.push({
-      code: "invalid_union",
-      input: final.value,
-      inst,
-      errors: results.map((result) => result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config()))),
-    });
+    pushUnionIssues(results, final, inst, ctx);
   } else {
     // Multiple matches - exclusive union failure
     final.issues.push({
@@ -2816,6 +2871,8 @@ export interface $ZodIntersectionDef<Left extends SomeType = $ZodType, Right ext
   type: "intersection";
   left: Left;
   right: Right;
+  /** Reports every key either side rejects, as JSON Schema's `allOf` does. */
+  independent?: boolean | undefined;
 }
 
 export interface $ZodIntersectionInternals<A extends SomeType = $ZodType, B extends SomeType = $ZodType>
@@ -2846,74 +2903,67 @@ export const $ZodIntersection: core.$constructor<$ZodIntersection> = /*@__PURE__
 
       if (async) {
         return Promise.all([left, right]).then(([left, right]) => {
-          return handleIntersectionResults(payload, left, right);
+          return handleIntersectionResults(payload, left, right, def.independent);
         });
       }
 
-      return handleIntersectionResults(payload, left, right);
+      return handleIntersectionResults(payload, left, right, def.independent);
     };
   }
 );
 
 export function mergeValues(
   a: any,
-  b: any
+  b: any,
+  // the pairs open above and their outputs as triples up to `depth`, made once a shared key holds objects
+  open?: unknown[],
+  depth = 0
 ): { valid: true; data: any } | { valid: false; mergeErrorPath: (string | number)[] } {
-  // const aType = parse.t(a);
-  // const bType = parse.t(b);
-
   if (a === b) {
     return { valid: true, data: a };
   }
   if (a instanceof Date && b instanceof Date && +a === +b) {
     return { valid: true, data: a };
   }
-  if (util.isPlainObject(a) && util.isPlainObject(b)) {
-    const newObj: any = { ...a, ...b };
-    if (Object.prototype.hasOwnProperty.call(newObj, "__proto__")) delete newObj.__proto__;
-    for (const key of Object.keys(a)) {
-      // own and enumerable is exactly membership in `Object.keys(b)`, without a scan per key
-      if (key === "__proto__" || !Object.prototype.propertyIsEnumerable.call(b, key)) continue;
-      const sharedValue = mergeValues(a[key], b[key]);
-      if (!sharedValue.valid) {
-        return {
-          valid: false,
-          mergeErrorPath: [key, ...sharedValue.mergeErrorPath],
-        };
-      }
-      newObj[key] = sharedValue.data;
-    }
-
-    return { valid: true, data: newObj };
+  const isObj = util.isPlainObject(a) && util.isPlainObject(b);
+  if (!isObj && (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)) {
+    return { valid: false, mergeErrorPath: [] };
   }
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) {
-      return { valid: false, mergeErrorPath: [] };
-    }
-
-    const newArray: unknown[] = [];
-    for (let index = 0; index < a.length; index++) {
-      const itemA = a[index];
-      const itemB = b[index];
-      const sharedValue = mergeValues(itemA, itemB);
-
-      if (!sharedValue.valid) {
-        return {
-          valid: false,
-          mergeErrorPath: [index, ...sharedValue.mergeErrorPath],
-        };
-      }
-
-      newArray.push(sharedValue.data);
-    }
-
-    return { valid: true, data: newArray };
+  // a pair already open is a cycle, closed by its output in progress
+  if (open)
+    for (let i = 0; i < depth; i += 3)
+      if (open[i] === a && open[i + 1] === b) return { valid: true, data: open[i + 2] };
+  const merged: any = isObj ? { ...a, ...b } : [];
+  if (open) {
+    open[depth] = a;
+    open[depth + 1] = b;
+    open[depth + 2] = merged;
   }
+  if (isObj && Object.prototype.hasOwnProperty.call(merged, "__proto__")) delete merged.__proto__;
 
-  return { valid: false, mergeErrorPath: [] };
+  for (const key of (isObj ? Object.keys(a) : (a as any[]).keys()) as Iterable<any>) {
+    // own and enumerable is exactly membership in `Object.keys(b)`, without a scan per key
+    if (isObj && (key === "__proto__" || !Object.prototype.propertyIsEnumerable.call(b, key))) continue;
+    const x = a[key];
+    if (!open && x !== b[key] && x !== null && typeof x === "object") open = [a, b, merged];
+    const sharedValue = mergeValues(x, b[key], open, depth + 3);
+    if (!sharedValue.valid) {
+      return {
+        valid: false,
+        mergeErrorPath: [key, ...sharedValue.mergeErrorPath],
+      };
+    }
+    merged[key] = sharedValue.data;
+  }
+  return { valid: true, data: merged };
 }
 
-function handleIntersectionResults(result: ParsePayload, left: ParsePayload, right: ParsePayload): ParsePayload {
+function handleIntersectionResults(
+  result: ParsePayload,
+  left: ParsePayload,
+  right: ParsePayload,
+  independent?: boolean
+): ParsePayload {
   // Track which side(s) reject each key. A key rejection is reported only when BOTH sides reject it, so a key owned by one branch survives the other's key schema. strictObject reports these as unrecognized_keys; a record with an open key schema reports one invalid_key per key.
   const unrecKeys = new Map<string, { l?: true; r?: true; u?: true }>();
   let unrecIssue: errors.$ZodRawIssue | undefined;
@@ -2921,6 +2971,7 @@ function handleIntersectionResults(result: ParsePayload, left: ParsePayload, rig
 
   const collect = (iss: errors.$ZodRawIssue, side: "l" | "r"): boolean => {
     let keys: string[];
+    if (independent) return false;
     if (iss.code === "unrecognized_keys" && !iss.path?.length) {
       unrecIssue ??= iss;
       keys = iss.keys as string[];
@@ -2944,6 +2995,7 @@ function handleIntersectionResults(result: ParsePayload, left: ParsePayload, rig
     return true;
   };
 
+  const n = result.issues.length;
   for (const iss of left.issues) {
     if (!collect(iss, "l")) result.issues.push(iss);
   }
@@ -2952,16 +3004,25 @@ function handleIntersectionResults(result: ParsePayload, left: ParsePayload, rig
     if (!collect(iss, "r")) result.issues.push(iss);
   }
 
+  // a side that stopped early never ran past its key check, so with nothing else to report every key rejection stands
+  const stopped = left.aborted || left.stopped || right.aborted || right.stopped;
+  const keep = stopped && result.issues.length === n;
+
   // Report only keys rejected by BOTH sides
   const aggregated: string[] = [];
   const rejected: errors.$ZodRawIssue[] = [];
   for (const [k, f] of unrecKeys) {
-    if (!f.l || !f.r) continue;
+    if (!keep && (!f.l || !f.r)) continue;
     if (f.u) aggregated.push(k);
     else if (keyIssues.has(k)) rejected.push(keyIssues.get(k)!);
   }
   if (aggregated.length) result.issues.push({ ...unrecIssue!, keys: aggregated });
   for (const iss of rejected) result.issues.push(iss);
+  // already failing, and an unfinished value has nothing to merge
+  if (stopped) {
+    result.stopped = true;
+    return result;
+  }
 
   const merged = mergeValues(left.value, right.value);
 
@@ -4487,7 +4548,7 @@ export const $ZodPipe: core.$constructor<$ZodPipe> = /*@__PURE__*/ core.$constru
 
 function handlePipeResult(left: ParsePayload, next: $ZodType, ctx: ParseContextInternal) {
   // Any issue stops the pipe, so a failing refinement never feeds its transform. An unrecognized key is the exception: it describes the input's extra properties, not the value being piped, and an enclosing intersection may yet reconcile it.
-  if (left.issues.some((iss) => iss.code !== "unrecognized_keys")) {
+  if (left.stopped || left.issues.some((iss) => iss.code !== "unrecognized_keys")) {
     // prevent further checks
     left.aborted = true;
     return left;
