@@ -410,6 +410,116 @@ test("a .catch() that takes a shared node's issues leaves them for the other ref
   expect(r.error?.issues.map((iss) => iss.path)).toEqual([["b", "id"]]);
 });
 
+// y's parse reaches x while x is still being parsed, so y finishes clean though x is invalid
+const pair = () => {
+  const x: any = { id: "nope" };
+  const y: any = { id: 2, next: x };
+  x.next = y;
+  return { a: x, b: y };
+};
+
+test("a node whose cycle closed through an unfinished node is parsed again once that node fails", async () => {
+  const Getter: any = z.object({
+    id: z.number(),
+    get next() {
+      return Getter;
+    },
+  });
+  const Pre: any = z.object({
+    id: z.number(),
+    next: z.preprocess(
+      (v) => v,
+      z.lazy(() => Pre)
+    ),
+  });
+  // the same node failing its own check instead of a field: the check runs after the node's entry is recorded
+  const Checked: any = z
+    .object({
+      id: z.any(),
+      get next() {
+        return Checked;
+      },
+    })
+    .refine((v) => typeof v.id === "number");
+  for (const N of [Getter, Pre, Checked]) {
+    const caught = z.object({ a: N.catch({ id: 0 }), b: N });
+    const subset = z.union([z.object({ a: N, b: N }), z.object({ b: N })]);
+    // nothing here suspends, so an async parse tracks it the same way
+    const results = [
+      caught.safeParse(pair()),
+      subset.safeParse(pair()),
+      await caught.safeParseAsync(pair()),
+      await subset.safeParseAsync(pair()),
+    ];
+    for (const r of results) expect(r.success).toBe(false);
+    expect(results[0]!.error!.issues.map((iss) => iss.path)).toEqual([
+      N === Checked ? ["b", "next"] : ["b", "next", "id"],
+    ]);
+  }
+});
+
+test("a union inside the cycle can't keep a node clean after a node it skipped fails", () => {
+  const Node: any = z.object({
+    id: z.number(),
+    get next() {
+      return Node.optional();
+    },
+    get up() {
+      return Node.optional();
+    },
+    get u() {
+      return z.union([z.object({ p: Node, q: Node }), z.object({ q: Node })]).optional();
+    },
+  });
+  // x and y close their cycle through the root, which is still being parsed when the union picks an option
+  const { a: x, b: y } = pair();
+  const root = { id: 1, u: { p: x, q: y } };
+  x.up = root;
+  expect(Node.safeParse(root).success).toBe(false);
+});
+
+test("parsing nodes again stays linear when shared nodes each skip a failing parent", () => {
+  let checks = 0;
+  const Node: any = z
+    .object({
+      id: z.number(),
+      get up() {
+        return Node.optional();
+      },
+      get parent() {
+        return Node.optional();
+      },
+      get kids() {
+        return z.array(Node);
+      },
+      get caught() {
+        return z.array(Node).catch([]);
+      },
+    })
+    .refine(() => ++checks > 0);
+  // each level shares one node between a failing parent and a valid one, and every node points back up
+  const root: any = { id: 0, kids: [], caught: [] };
+  let cur = root;
+  for (let i = 1; i <= 40; i++) {
+    const shared: any = { id: i, kids: [], caught: [] };
+    const a = { id: "nope", parent: cur, kids: [shared], caught: [] };
+    shared.up = a;
+    cur.caught.push(a, { id: i, parent: cur, kids: [shared], caught: [] });
+    cur = shared;
+  }
+  expect(Node.safeParse(root).success).toBe(true);
+  expect(checks).toBeLessThan(40 * 10);
+
+  // a failure only drops what skipped the failed node: these siblings fail, but the chain they share skipped the root alone
+  const chain: any[] = Array.from({ length: 40 }, (_, id) => ({ id, parent: root, kids: [], caught: [] }));
+  for (let i = 0; i + 1 < chain.length; i++) chain[i].kids.push(chain[i + 1]);
+  const top: any = { id: 0, kids: [], caught: chain.map(() => ({ id: "nope", kids: [chain[0]], caught: [] })) };
+  for (const node of chain) node.parent = top;
+  checks = 0;
+  expect(Node.safeParse(top).success).toBe(true);
+  expect(checks).toBeLessThan(40 * 3);
+});
+
 test("a concurrent reference reports issues and runs checks and transforms as a sync parse does", async () => {
   const build = (slow: any) => {
     const Node: any = z
@@ -591,6 +701,58 @@ test("a cycle through z.intersection validates but does not mirror the graph", (
   const bad: any = { id: "nope" };
   bad.self = bad;
   expect(Node.safeParse(bad).success).toBe(false);
+});
+
+test("z.intersection merges two different cyclic outputs into a cycle", async () => {
+  const make = (): any => {
+    const S: any = z.object({
+      id: z.number(),
+      get next() {
+        return S.optional();
+      },
+    });
+    return S;
+  };
+  const I = z.intersection(make(), make());
+
+  const loop: any = { id: 1 };
+  loop.next = loop;
+  const ring: any[] = [{ id: 0 }, { id: 1 }, { id: 2 }];
+  for (let i = 0; i < 3; i++) ring[i].next = ring[(i + 1) % 3];
+
+  for (const parse of [(x: unknown) => I.parse(x), (x: unknown) => I.parseAsync(x)]) {
+    const l: any = await parse(loop);
+    expect(l).toEqual({ id: 1, next: l });
+    expect(l.next).toBe(l);
+    let r: any = await parse(ring[0]);
+    const first = r;
+    for (let i = 0; i < 3; i++, r = r.next) expect(r.id).toBe(i);
+    expect(r).toBe(first);
+  }
+
+  // one left node meets a different right node on each lap, so the merge must key on the pair
+  const A: any = z.object({
+    get next() {
+      return A;
+    },
+  });
+  const B1: any = z.object({
+    get next() {
+      return B2;
+    },
+  });
+  const B2: any = z.object({
+    get next() {
+      return B1;
+    },
+  });
+  const out: any = z.intersection(A, B1).parse(loop);
+  expect(out.next).not.toBe(out);
+  expect(out.next.next).toBe(out);
+
+  const bad: any = { id: 1, next: { id: "x" } };
+  bad.next.next = bad;
+  expect(I.safeParse(bad).success).toBe(false);
 });
 
 test("keeps two cycles and a shared node distinct in one input", () => {
@@ -1169,6 +1331,33 @@ test("a repeat visit reports the first visit's issues at its own path", async ()
   }
 });
 
+test("a repeat visit of a node with over 100 issues reports one, an aborting one if any", () => {
+  const Node: any = z.object({
+    tags: z.array(z.string().refine(() => false, "bad tag")),
+    id: z.number(),
+    get kids() {
+      return z.array(Node);
+    },
+  });
+  const shared = { tags: Array(101).fill("t"), id: "x", kids: [] };
+  const issues = Node.safeParse({ tags: [], id: 0, kids: [shared, shared] }).error!.issues;
+  expect(issues.length).toBe(103);
+  expect(issues[102]).toMatchObject({ code: "invalid_type", path: ["kids", 1, "id"] });
+
+  // levels of nodes reached twice each grow the count by one past the limit instead of doubling it
+  let node: any = { tags: [], id: "x", kids: [] };
+  for (let i = 0; i < 30; i++)
+    node = {
+      tags: [],
+      id: i,
+      kids: [
+        { tags: [], id: i, kids: [node] },
+        { tags: [], id: i, kids: [node] },
+      ],
+    };
+  expect(Node.safeParse(node).error!.issues.length).toBe(151);
+});
+
 test("union options that re-run one child report its issues as the first run did", () => {
   const U: any = z.union([
     z.object({
@@ -1191,9 +1380,12 @@ test("union options that re-run one child report its issues as the first run did
     { code: "custom", path: ["child", "x"], message: "short" },
   ]);
 
-  const [{ errors }] = U.safeParse({ kind: "a", x: "q", child: { kind: "b", y: "no" } }).error!.issues as any;
-  expect(errors[1].at(-1)).toEqual(errors[0].at(-1));
-  expect(errors[0].at(-1).errors.map((o: any) => o.map((iss: any) => iss.path))).toEqual([[["kind"], ["x"]], [["y"]]]);
+  // both options report the re-run child the same way, so it is reported once beside the union
+  const [own, child] = U.safeParse({ kind: "a", x: "q", child: { kind: "b", y: "no" } }).error!.issues as any;
+  const paths = (iss: any) => iss.errors.map((o: any) => o.map((i: any) => i.path));
+  expect(paths(own)).toEqual([[["x"]], [["kind"], ["y"]]]);
+  expect(child.path).toEqual(["child"]);
+  expect(paths(child)).toEqual([[["kind"], ["x"]], [["y"]]]);
 
   // an issue with no path yet stays without one, though the first visit's copy has gained one since
   const X: any = z.strictObject({
@@ -1245,4 +1437,60 @@ test("a deep failure holds memory in proportion to its issues, not its depth", (
   // the error grows linearly with depth here, so a cache copying it per level grows quadratically
   const small = measure(25);
   expect(measure(200) / small).toBeLessThan(16);
+});
+
+test("a nested parse that throws inside a check leaves the outer parse's entries intact", () => {
+  const Boom: any = z.object({
+    s: z.string().transform((s) => JSON.parse(s)),
+    get kids() {
+      return z.array(Boom);
+    },
+  });
+  const Node: any = z.object({
+    id: z.number(),
+    probe: z.any().refine(() => {
+      try {
+        Boom.parse({ s: "{", kids: [] });
+      } catch {}
+      return true;
+    }),
+    get kids() {
+      return z.array(Node);
+    },
+  });
+  // the catch drops a's issues, so only b's reuse of the shared node can report them
+  const shared = { id: "nope", probe: 1, kids: [] };
+  expect(
+    z.object({ a: Node.catch({ id: 0, probe: 1, kids: [] }), b: Node }).safeParse({ a: shared, b: shared }).success
+  ).toBe(false);
+});
+
+test("a parse that throws retains nothing it built", async () => {
+  // es2020 is the target, and its lib predates WeakRef
+  const { WeakRef: Weak } = globalThis as unknown as {
+    WeakRef: new <T extends object>(target: T) => { deref(): T | undefined };
+  };
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc") as () => void;
+  let ref: { deref(): object | undefined } | undefined;
+  const Node: any = z.object({
+    token: z.any().transform(() => {
+      const token = {};
+      ref = new Weak(token);
+      return token;
+    }),
+    bad: z.any().transform(() => {
+      throw new Error("boom");
+    }),
+    get kids() {
+      return z.array(Node);
+    },
+  });
+  expect(() => Node.parse({ token: 1, bad: 1, kids: [] })).toThrow("boom");
+  for (let attempt = 0; attempt < 10 && ref!.deref(); attempt++) {
+    // a weak target survives until the job that created it ends
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    gc();
+  }
+  expect(ref!.deref()).toBeUndefined();
 });
